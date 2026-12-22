@@ -43,7 +43,8 @@ export function streamOutScript(
   techLef: string,
   macroLef: string,
   outGds: string,
-  mapFile?: string
+  mapFile?: string,
+  masterGds?: string
 ): string {
   // A LEF/DEF layer map (e.g. the PDK sky130A.map) is required for real GDS
   // layer numbers: plain LEF carries no GDS numbers, so without a map KLayout
@@ -57,9 +58,40 @@ opt.lefdef_config.read_lef_with_def = False
 opt.lefdef_config.lef_files = [${JSON.stringify(techLef)}, ${JSON.stringify(macroLef)}]${mapLine}
 ly = pya.Layout()
 ly.read(${JSON.stringify(defFile)}, opt)
-# Report first so a write failure still leaves diagnostics.
+top = ly.top_cell()
+if top is None:
+    raise RuntimeError("DEF has no unique top cell")
+print("STREAM_TOP:" + top.name)
+library = ${JSON.stringify(masterGds ?? "")}
+if library:
+    lib = pya.Layout()
+    lib.read(library)
+    if lib.dbu != ly.dbu:
+        raise RuntimeError("GDS and DEF database units differ")
+    merged = []
+    for cell in list(ly.each_cell()):
+        if cell == top:
+            continue
+        # KLayout synthesizes separate cells for routed vias.
+        if cell.name.startswith("VIA_") and not cell.bbox().empty():
+            continue
+        master = lib.cell(cell.name)
+        if master is None or master.bbox().empty():
+            raise RuntimeError("Missing GDS master for " + cell.name)
+        cell.clear()
+        cell.copy_tree(master)
+        merged.append(cell.name)
+    if not merged:
+        raise RuntimeError("No standard-cell geometry merged")
+    print("STREAM_MERGED:" + str(len(merged)))
 print("STREAM_CELLS:" + str(len([c for c in ly.each_cell()])))
 ly.write(${JSON.stringify(outGds)})
+check = pya.Layout()
+check.read(${JSON.stringify(outGds)})
+if check.top_cell().name != top.name or check.top_cell().bbox().empty():
+    raise RuntimeError("GDS readback has no matching nonempty top")
+if library and any(not check.has_cell(name) or check.cell(name).bbox().empty() for name in merged):
+    raise RuntimeError("Missing geometry on GDS readback")
 print("STREAM_WROTE:" + ${JSON.stringify(outGds)})
 `;
 }

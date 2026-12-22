@@ -2,7 +2,7 @@ import test from "node:test";
 import assert from "node:assert/strict";
 import { parseGdsInfoJson } from "../src/tools/info.js";
 import { parseLyrdb, parseLyrdbDescriptions, classifyDrc } from "../src/tools/drc.js";
-import { parseLvsLog } from "../src/tools/lvs.js";
+import { parseLvsLog, verifyLvs } from "../src/tools/lvs.js";
 import { parseExtStats } from "../src/tools/extract.js";
 
 test("parseGdsInfoJson extracts layout metadata", () => {
@@ -17,15 +17,15 @@ GDSINFO_JSON:{"dbu":0.001,"cells":[{"name":"T","is_top":true,"bbox_dbu":[0,0,100
   assert.equal(parseGdsInfoJson("no marker here"), null);
 });
 
-test("classifyDrc splits Sky130 li.6 LEF-abstract pins from actionable rules", () => {
+test("a li.6 name does not justify a blanket waiver", () => {
   const { actionable, informational } = classifyDrc([
     { rule: "li.6", description: "Local Interconnect Width", count: 91 },
     { rule: "met1.1", description: "metal width", count: 2 },
     { rule: "licon.8", count: 1 },
   ]);
-  assert.equal(informational.length, 1);
-  assert.equal(informational[0].rule, "li.6");
-  assert.equal(actionable.length, 2);
+  assert.equal(informational.length, 0);
+  assert.equal(actionable[0].rule, "li.6");
+  assert.equal(actionable.length, 3);
   assert.ok(actionable.some((v) => v.rule === "met1.1"));
   assert.ok(actionable.some((v) => v.rule === "licon.8"));
 });
@@ -66,4 +66,32 @@ test("parseExtStats is tolerant of missing counters", () => {
   const stats = parseExtStats("Extracted 12 devices and 8 nets");
   assert.equal(stats.devices, 12);
   assert.equal(stats.nets, 8);
+});
+
+test("hierarchical LVS binds counts and verdict to the requested top", () => {
+  const child = "Netlists match uniquely.\n";
+  const summary = "Circuit 1 contains 11 devices, Circuit 2 contains 21 devices. *** MISMATCH ***\n"
+    + "Circuit 1 contains 18 nets, Circuit 2 contains 30 nets. *** MISMATCH ***\n";
+  const output = child + summary + "Result: Netlists do not match.\nLVS Done.\n";
+  const top = { name: ["counter","counter"], devices: [[["DFF",11]],[["DFF",21]]],
+    nets: [18,30], badnets: [["n1"]], badelements: [] };
+  const report = "Subcircuit summary:\nCircuit 1: counter |Circuit 2: counter\n" + summary + "Netlists do not match.";
+  const parsed = verifyLvs(output, report, [top], "counter", "counter");
+  assert.equal(parsed.match, false);
+  assert.throws(() => verifyLvs(output, report.replace("30 nets", "18 nets"), [top], "counter", "counter"));
+  assert.throws(() => verifyLvs(output, "Netlists do not match.", [top], "counter", "counter"));
+  assert.equal(parsed.deviceCount2, 21);
+  assert.equal(parsed.netCount2, 30);
+  assert.equal(parseLvsLog(child).match, null);
+  assert.equal(parseLvsLog(output + "Result: Circuits match uniquely.").match, null);
+  assert.throws(() => verifyLvs(output, report, [top], "wrong", "counter"));
+  assert.throws(() => verifyLvs(output.replace("LVS Done.", ""), report, [top], "counter", "counter"));
+  assert.throws(() => verifyLvs(output, report, [{...top, nets:[2,3]}], "counter", "counter"));
+  assert.throws(() => verifyLvs(output.replace("Netlists do not match.", "Circuits match uniquely."), report, [top], "counter", "counter"));
+  assert.throws(() => verifyLvs("Parameter list mismatch in DFF\n" + output, report, [top], "counter", "counter"));
+});
+
+test("a marker with a zero multiplicity still prevents a clean report", () => {
+  const xml = "<items><item id='1'><category>li.6</category><multiplicity>0</multiplicity></item></items>";
+  assert.deepEqual(classifyDrc(parseLyrdb(xml)).actionable, [{rule:"li.6",count:1}]);
 });

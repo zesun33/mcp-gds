@@ -18,3 +18,5 @@ MEMORY.local.md
 .memory/
 *.memory.md
 *.local.md
+lvs-*.json
+lvs-*.log.stdout

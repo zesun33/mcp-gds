@@ -1,3 +1,4 @@
+import { randomUUID } from "node:crypto";
 import * as fs from "node:fs/promises";
 import * as path from "node:path";
 import { ToolRunner } from "../runner.js";
@@ -27,7 +28,7 @@ const PDK_DRC_DECKS: Record<string, string> = {
 
 export function parseLyrdb(xml: string): DrcViolation[] {
   const byRule = new Map<string, { description?: string; count: number }>();
-  const itemRe = /<item>([\s\S]*?)<\/item>/g;
+  const itemRe = /<item\b[^>]*>([\s\S]*?)<\/item>/g;
   let m: RegExpExecArray | null;
   while ((m = itemRe.exec(xml)) !== null) {
     const body = m[1];
@@ -35,7 +36,7 @@ export function parseLyrdb(xml: string): DrcViolation[] {
     const mult = body.match(/<multiplicity>(\d+)<\/multiplicity>/);
     const rule = (cat ? cat[1] : "unknown").trim();
     const entry = byRule.get(rule) ?? { count: 0 };
-    entry.count += mult ? parseInt(mult[1], 10) : 1;
+    entry.count += mult ? Math.max(1, parseInt(mult[1], 10)) : 1;
     byRule.set(rule, entry);
   }
   return [...byRule.entries()].map(([rule, v]) => ({ rule, count: v.count }));
@@ -73,23 +74,9 @@ function generatedDeck(layers: string[], widthUm: number, spaceUm: number): stri
  * Pass deckFile for a real PDK rule deck.
  */
 
-/** Sky130 foundry li.6 on LEF pin abstracts — real geometry, not a dropped finding. */
-export function isLefAbstractPinArtifact(v: DrcViolation): boolean {
-  const hay = `${v.rule} ${v.description ?? ""}`;
-  if (/\bli\.6\b/i.test(hay)) return true;
-  return /lef[- ]abstract/i.test(hay);
-}
-
-export function classifyDrc(violations: DrcViolation[]): {
-  actionable: DrcViolation[];
-  informational: DrcViolation[];
-} {
-  const actionable: DrcViolation[] = [];
-  const informational: DrcViolation[] = [];
-  for (const v of violations) {
-    (isLefAbstractPinArtifact(v) ? informational : actionable).push(v);
-  }
-  return { actionable, informational };
+/** No rule-wide waivers. Review the actual marker in the saved database. */
+export function classifyDrc(violations: DrcViolation[]) {
+  return { actionable: violations, informational: [] as DrcViolation[] };
 }
 
 export async function runDrc(
@@ -106,7 +93,8 @@ export async function runDrc(
 
   const base = path.resolve(options.cwd || process.cwd());
   const report = options.reportFile || options.gdsFile.replace(/\.(gds|oas)$/i, "") + ".lyrdb";
-  const ts = Date.now();
+  if (await fs.lstat(path.resolve(base, report)).catch(() => null)) return fail(["Report already exists: " + report]);
+  const ts = randomUUID();
   const tmpDeck = `.gds_deck_tmp_${ts}.drc`;
 
   try {
@@ -128,6 +116,12 @@ export async function runDrc(
       if (layers.length === 0) {
         return fail(["No layers found to check (empty layout)."]);
       }
+      if (layers.some(l => !/^\d+\/\d+$/.test(l) || !info.layers.some(layer => layer.layer === l))) {
+        return fail(["Requested DRC layer is invalid or absent from the layout."]);
+      }
+      if (![options.widthUm ?? 0.06, options.spaceUm ?? 0.09].every(n => Number.isFinite(n) && n > 0)) {
+        return fail(["Expected positive finite DRC limits."]);
+      }
       deck = tmpDeck;
       await fs.writeFile(
         path.join(base, tmpDeck),
@@ -142,7 +136,7 @@ export async function runDrc(
       { cwd: base, timeoutMs: options.timeoutMs ?? 120000 }
     );
 
-    if (res.exitCode !== 0) {
+    if (res.exitCode !== 0 || res.timedOut) {
       const tail = `${res.stdout}\n${res.stderr}`.split("\n").map((l) => l.trim()).filter(Boolean).slice(-5);
       return { ...fail([`KLayout DRC failed (exit ${res.exitCode}).`, ...tail]), reportFile: report };
     }
@@ -154,6 +148,10 @@ export async function runDrc(
       return { ...fail(["DRC ran but no report database was written."]), reportFile: report };
     }
 
+    if (!/<report-database>[\s\S]*<items\s*(?:\/>|>[\s\S]*<\/items>)[\s\S]*<\/report-database>\s*$/.test(xml)
+        || (xml.match(/<item\b/g)?.length ?? 0) !== (xml.match(/<\/item>/g)?.length ?? 0)) {
+      return { ...fail(["Incomplete KLayout report database."]), reportFile: report };
+    }
     const parsed = parseLyrdb(xml);
     const descs = parseLyrdbDescriptions(xml);
     for (const v of parsed) {
@@ -162,13 +160,11 @@ export async function runDrc(
     }
     const { actionable, informational } = classifyDrc(parsed);
     const total = actionable.reduce((n, v) => n + v.count, 0);
+    if (!Number.isSafeInteger(total) || total < (xml.match(/<item\b/g)?.length ?? 0)) {
+      return { ...fail(["Invalid KLayout marker counts."]), reportFile: report };
+    }
     const infoCount = informational.reduce((n, v) => n + v.count, 0);
     const warnings: string[] = [];
-    if (infoCount > 0) {
-      warnings.push(
-        `${infoCount} informational finding(s) classified as Sky130 LEF-abstract pin artifacts (li.6-class). Reported, not silently dropped; not foundry-clean.`
-      );
-    }
     const deckLabel =
       options.deckFile ??
       (options.pdk ? PDK_DRC_DECKS[options.pdk] ?? options.pdk : "generated-generic");

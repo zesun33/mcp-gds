@@ -26,6 +26,9 @@ export interface StreamOutResult {
   defFile: string;
   gdsFile?: string;
   cellsWritten?: number;
+  geometry?: "abstract" | "merged";
+  topCell?: string;
+  mergedCells?: number;
   warnings: string[];
   errors: string[];
 }
@@ -40,9 +43,9 @@ export interface DrcResult {
   success: boolean;
   gdsFile: string;
   deck: string;
-  /** Actionable foundry/geometry hits (excludes classified LEF-abstract pin artifacts). */
+  /** All markers emitted by the selected deck. */
   violations: DrcViolation[];
-  /** Sky130 li.6-class LEF-abstract pin hits: reported, not dropped, not treated as clean-fail. */
+  /** Reserved for compatibility. A rule name alone is never a waiver. */
   informational: DrcViolation[];
   totalViolations: number;
   informationalCount: number;
@@ -54,7 +57,10 @@ export interface DrcResult {
 
 export interface LvsResult {
   success: boolean;
-  match: boolean;
+  match: boolean | null;
+  topVerified: boolean;
+  jsonFile?: string;
+  stdoutFile?: string;
   circuit1: string;
   circuit2: string;
   netCount1?: number;

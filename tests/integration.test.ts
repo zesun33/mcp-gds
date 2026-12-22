@@ -128,6 +128,10 @@ test("Integration: lvs_netgen matches identical netlists", async () => {
   });
   assert.equal(res.success, true, `LVS failed: ${res.errors.join("; ")}`);
   assert.equal(res.match, true);
+  assert.equal(res.topVerified, true);
+  for (const artifact of [res.logFile, res.jsonFile, res.stdoutFile]) {
+    assert.ok(artifact && (await fs.stat(path.join(projectRoot, artifact))).size > 0);
+  }
   assert.equal(res.netCount1, 4);
   assert.equal(res.deviceCount1, 2);
 });
@@ -226,6 +230,8 @@ pdkIt("Integration (PDK): gds_stream_out resolves Sky130 macros with pdk", async
   try {
     assert.equal(res.success, true, `sky130 stream-out failed: ${res.errors.join("; ")}`);
     assert.ok((res.cellsWritten ?? 0) > 0, "expected cells in streamed GDS");
+    assert.equal(res.geometry, "merged");
+    assert.ok((res.mergedCells ?? 0) > 0);
     // The PDK layer map must apply: plain LEF carries no GDS numbers, so
     // without sky130A.map KLayout emits pseudo-layers and extraction finds
     // no connectivity. met1 must land on its real 68/20.
@@ -234,5 +240,39 @@ pdkIt("Integration (PDK): gds_stream_out resolves Sky130 macros with pdk", async
     assert.ok(info.layers.some((l: { layer: string }) => l.layer === "68/20"), `expected real met1 68/20, got: ${info.layers.map((l: { layer: string }) => l.layer).join(", ")}`);
   } finally {
     await fs.rm(path.join(projectRoot, "stream_sky130_tmp.gds"), { force: true });
+  }
+});
+
+test("Integration: a matching child cannot hide a broken top or a malformed instance", async () => {
+  const cwd = await fs.mkdtemp(path.join(projectRoot, "hierarchy-"));
+  try {
+    const inv = (await fs.readFile(path.join(projectRoot, "fixtures/inv_a.spice"), "utf8"))
+      .replace(/^\.end\s*$/im, "");
+    const good = inv + [
+      ".subckt chain A Y vdd vss",
+      "X1 A n1 vdd vss inv",
+      "X2 n1 n2 vdd vss inv",
+      "X3 n2 Y vdd vss inv",
+      ".ends", ".end", "",
+    ].join("\n");
+    await fs.writeFile(path.join(cwd, "good.spice"), good);
+    const compare = async (other: string, logFile: string) => runLvs(runner, {
+      schematicNetlist: "good.spice", schematicCell: "chain",
+      layoutNetlist: other, layoutCell: "chain", cwd, logFile,
+    });
+    await fs.writeFile(path.join(cwd, "broken.spice"), good.replace("X3 n2 Y", "X3 n1 Y"));
+    const broken = await compare("broken.spice", "broken.log");
+    assert.equal(broken.success, true, JSON.stringify(broken));
+    assert.equal(broken.topVerified, true);
+    assert.equal(broken.deviceCount1, 3);
+    assert.equal(broken.match, false);
+    assert.equal((await compare("good.spice", "broken.log")).success, false, "must refuse stale logs");
+    await fs.writeFile(path.join(cwd, "invalid.spice"), good.replace("X3 n2 Y", "X3 Y"));
+    const invalid = await compare("invalid.spice", "invalid.log");
+    assert.equal(invalid.success, false, JSON.stringify(invalid));
+    assert.equal(invalid.topVerified, false);
+    assert.equal(invalid.match, null);
+  } finally {
+    await fs.rm(cwd, { recursive: true, force: true });
   }
 });

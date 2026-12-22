@@ -51,12 +51,24 @@ export async function runExtract(
 
   const base = path.resolve(options.cwd || process.cwd());
   const out = options.outputSpice || options.source.replace(/\.(mag|gds|oas)$/i, "") + "_extracted.spice";
-  const scriptName = `.mag_extract_tmp_${Date.now()}.tcl`;
-  const isGds = /\.(gds|oas)$/i.test(options.source);
-
-  const script = isGds
-    ? `gds read ${options.source}\nload ${options.cell ?? "TOP"}\nextract do local\nextract all\next2spice lvs\next2spice\nquit -noprompt\n`
-    : `load ${options.source}\n${options.cell ? `select cell ${options.cell}\n` : ""}extract do local\nextract all\next2spice lvs\next2spice\nquit -noprompt\n`;
+  const wanted = options.cell ?? (/\.(gds|oas)$/i.test(options.source) ? "TOP" : path.basename(options.source, ".mag"));
+  const produced = wanted + ".spice";
+  const outputPath = path.resolve(base, out);
+  if (await fs.lstat(outputPath).catch(() => null)) return fail(["Output already exists: " + out]);
+  if (!/^[a-zA-Z0-9_.$-]+$/.test(wanted) || /[{}\r\n]/.test(options.source)) {
+    return fail(["Invalid cell name or layout path."]);
+  }
+  // Magic writes intermediate .ext files by cell name. Isolate every run
+  // so stale extraction data and unrelated user files cannot be reused.
+  const scratch = await fs.mkdtemp(path.join(base, ".magic-"));
+  const dir = path.basename(scratch);
+  const scriptName = dir + "/extract.tcl";
+  const script = [
+    ...(/\.(gds|oas)$/i.test(options.source)
+      ? ["gds read {" + options.source + "}", "load {" + wanted + "}"]
+      : ["load {" + options.source + "}", ...(options.cell ? ["select cell {" + wanted + "}"] : [])]),
+    "cd " + dir, "extract do local", "extract all", "ext2spice lvs", "ext2spice", "quit -noprompt", "",
+  ].join("\n");
 
   // Tech resolution: explicit .magicrc paths pass through untouched (must
   // be container-visible). Otherwise default to the mounted PDK tech when a
@@ -68,16 +80,6 @@ export async function runExtract(
     tech === "sky130A" ? ["-rcfile", pdkTechRc] : tech ? ["-T", tech] : [];
   const extraEnv = tech === "sky130A" ? { PDK_ROOT: "/pdk" } : undefined;
   const scriptPath = path.join(base, scriptName);
-  // Snapshot pre-existing .spice files: magic exits 0 even when the load
-  // fails, so only a file created BY this run counts as success.
-  const before = new Set<string>();
-  try {
-    for (const name of await fs.readdir(base)) {
-      if (name.endsWith(".spice")) before.add(name);
-    }
-  } catch {
-    // unreadable cwd surfaces below
-  }
   try {
     await fs.writeFile(scriptPath, script, "utf-8");
     const magicArgs = [...techFlag, "-dnull", "-noconsole", scriptName];
@@ -97,42 +99,22 @@ export async function runExtract(
       .map((l) => l.trim())
       .find((l) => /no such file|cannot open|nothing here to extract|no cells? (found|extracted)/i.test(l));
     if (loadFailure) {
-      // Magic may still have written a stub <source-stem>.spice; remove it.
-      const stem = path.basename(options.source).replace(/\.(mag|gds|oas)$/i, "");
-      await fs.rm(path.join(base, `${stem}.spice`), { force: true });
       return { ...fail([`Magic could not load the source layout: ${loadFailure.slice(0, 200)}`]) };
     }
-    // Bare ext2spice writes <cell>.spice (a filename argument would be
-    // taken as a cell name); adopt the freshest NEW output for the caller.
-    let produced: string | null = null;
-    try {
-      const names = await fs.readdir(base);
-      let best = -1;
-      for (const name of names) {
-        if (!name.endsWith(".spice") || before.has(name)) continue;
-        const st = await fs.stat(path.join(base, name));
-        if (st.mtimeMs > best) {
-          best = st.mtimeMs;
-          produced = name;
-        }
-      }
-    } catch {
-      produced = null;
-    }
-
-    if (res.exitCode !== 0 || !produced) {
+    // Accept only the requested cell's new output, never other concurrent files.
+    const stat = await fs.stat(path.join(scratch, produced)).catch(() => null);
+    if (res.exitCode !== 0 || res.timedOut || !stat?.size) {
       const tail = combined.split("\n").map((l) => l.trim()).filter(Boolean).slice(-6);
       return { ...fail([`Magic extraction failed (exit ${res.exitCode}).`, ...tail]) };
     }
-    if (produced !== out) {
-      await fs.rename(path.join(base, produced), path.join(base, out));
+    const body = await fs.readFile(path.join(scratch, produced), "utf8");
+    const top = body.split(/^\s*\.subckt\s+/im).slice(1)
+      .filter(block => block.split(/\s+/, 1)[0] === wanted);
+    if (top.length !== 1 || !/^\.ends\b/im.test(top[0]) ||
+        !/^[XMDRCQ]\S+\s+\S+/im.test(top[0].split(/^\.ends\b/im)[0])) {
+      return fail(["Extracted SPICE lacks the requested nonempty subcircuit."]);
     }
-    // A stub without any subcircuit is not an extraction (see above).
-    const body = await fs.readFile(path.join(base, out), "utf-8").catch(() => "");
-    if (!/^\s*\.subckt/im.test(body)) {
-      await fs.rm(path.join(base, out), { force: true });
-      return { ...fail(["Extracted SPICE contains no subcircuit; the source cell is likely missing or empty."]) };
-    }
+    await fs.writeFile(outputPath, body, {flag:"wx"});
 
     const stats = parseExtStats(combined);
     const warnings =
@@ -148,6 +130,6 @@ export async function runExtract(
       errors: [],
     };
   } finally {
-    await fs.rm(scriptPath, { force: true });
+    await fs.rm(scratch, { recursive: true, force: true });
   }
 }

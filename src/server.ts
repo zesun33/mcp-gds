@@ -52,7 +52,7 @@ export function createServer(runner: ToolRunner = new ToolRunner()): Server {
     {
       name: "gds_stream_out",
       description:
-        "Streams a DEF layout to GDSII via headless KLayout using Nangate45 LEFs (abstract cell footprints; full transistor GDS needs the PDK). Pass pdk 'sky130A' (needs MCP_GDS_PDK_ROOT) to resolve Sky130 macros. Use to produce DRC input or handoff previews, not tapeout signoff.",
+        "Streams a DEF layout to GDSII via headless KLayout using Nangate45 LEFs (abstract cell footprints; full transistor GDS needs the PDK). Pass pdk 'sky130A' (needs MCP_GDS_PDK_ROOT) to merge PDK standard-cell GDS with the routed DEF and verify geometry on readback. Use to produce DRC input or handoff previews, not tapeout signoff.",
       inputSchema: {
         type: "object",
         properties: {
@@ -122,7 +122,7 @@ export function createServer(runner: ToolRunner = new ToolRunner()): Server {
     {
       name: "lvs_netgen",
       description:
-        "Compares two SPICE netlists with Netgen batch LVS and reports match/mismatch with net/device counts. Compares netlists only; use extract_magic to derive a layout netlist first. Does not do DRC.",
+        "Compares two SPICE netlists with Netgen batch LVS. Checks the requested top against the JSON and terminal verdict, retaining raw evidence. Incomplete results return success false and match null. Compares netlists only; use extract_magic to derive a layout netlist first. Does not do DRC.",
       inputSchema: {
         type: "object",
         properties: {

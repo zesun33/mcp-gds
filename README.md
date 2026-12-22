@@ -12,7 +12,7 @@ Inspect layouts, stream out GDS, and run geometry or netlist checks through an M
 
 **What to expect:** Tool availability, then layout summaries and check results for the chosen inputs/decks.
 
-**Current scope:** Published MCP server for layout and netlist checks. Smoke geometry checks use the selected deck; PDK-specific extraction/LVS requires appropriate technology and setup files. The npx command waits for an MCP client.
+**Current scope:** Nangate45 supports abstract geometry smoke tests. SKY130 uses merged cell geometry, Magic extraction and verified top-level Netgen comparisons.
 
 **Start here:** [Runtime requirements and configuration](README.md#execution-runtime).
 
@@ -55,7 +55,7 @@ export MCP_GDS_PDK_ROOT=/path/to/pdks/volare/sky130/versions/<sha>
 | :--- | :--- | :--- |
 | `lvs_netgen` | structural compare (`nosetup`) | `pdk: "sky130A"` uses the real `sky130A_setup.tcl` with device mapping |
 | `extract_magic` | generic tech (flow plumbing) | `-rcfile` Sky130 tech + `PDK_ROOT=/pdk`: real transistor extraction |
-| `drc_klayout` | generated smoke deck | `pdk: "sky130A"` runs the foundry `sky130A.lydrc` deck |
+| `drc_klayout` | generated smoke deck | `pdk: "sky130A"` runs the PDK `sky130A.lydrc` deck |
 
 Validated live: Magic-extracted `sky130_fd_sc_hd__inv_1` (nfet+pfet with areas) matches the PDK reference netlist (`Netlists match uniquely`, 6/6 nets, 2/2 devices). Magic ≥ 8.3.411 is required by the Sky130 tech (the ASIC image ships conda Magic 8.3.486).
 
@@ -117,6 +117,7 @@ The examples below illustrate tool requests and result fields. Timings, counts, 
 {
   "success": true,
   "match": true,
+  "topVerified": true,
   "netCount1": 4,
   "netCount2": 4,
   "deviceCount1": 2,
@@ -126,13 +127,30 @@ The examples below illustrate tool requests and result fields. Timings, counts, 
 
 ---
 
+## Checking a routed SKY130 design
+
+Use a separate working directory for each attempt. Set `MCP_GDS_PDK_ROOT` to the same PDK version as OpenROAD and build the local servers with `npm run build`.
+
+1. Stream the detailed DEF with `pdk: "sky130A"`. Check `geometry === "merged"` and the returned `topCell`.
+2. Run `drc_klayout` with `pdk: "sky130A"` and inspect the saved report. A clean result applies to this deck and configuration only.
+3. Run `extract_magic` with the streamed GDS as `source` and the design name as `cell`. Each extraction uses a private directory for intermediate files.
+4. Compare the OpenROAD `poweredSpiceFile` with the extracted `spiceFile` using `lvs_netgen`. Set both cell names and `pdk: "sky130A"`. The reported counts belong to the requested top comparison after Netgen simplification.
+
+| Outcome | success | topVerified | match |
+|---|---|---|---|
+| Top comparison passed | true | true | true |
+| Verified mismatch, including property errors | true | true | false |
+| Invalid netlist or incomplete or conflicting evidence | false | false | null |
+
+Keep `logFile`, `stdoutFile` and `jsonFile` together to inspect the decision. Matching a child cell cannot establish a top-level match. This comparison checks layout connectivity against the implementation. Verify RTL functionality separately.
+
 ## Tools Exposed
 
 | Tool | Parameters | Engine | Description |
 | :--- | :--- | :--- | :--- |
 | `gds_info` | `gds_file: string`, `cwd?: string` | KLayout `pya` headless | Cells, top cells, bounding boxes, per-layer shape counts. No PDK needed. |
-| `gds_stream_out` | `def_file: string`, `gds_file?: string`, `pdk?: "sky130A"`, `cwd?: string` | KLayout + Nangate45 LEFs | DEF-to-GDSII stream-out (abstract cell footprints; full transistor GDS needs the PDK). `pdk: "sky130A"` (needs `MCP_GDS_PDK_ROOT`) resolves Sky130 macros via PDK LEFs **and** applies the foundry `sky130A.map` layer map — without it KLayout emits pseudo-layers and Magic extraction finds no connectivity. |
-| `drc_klayout` | `gds_file: string`, `deck_file?: string`, `pdk?: "sky130A"`, `width_um?: number`, `space_um?: number`, `cwd?: string` | KLayout batch `-b -r` | Generated generic width/space smoke deck, or a PDK/custom `.drc` deck. Parses `.lyrdb` to per-rule counts. Sky130 `li.6` LEF-abstract pin hits are classified as `informational` (reported, not dropped, not treated as `clean: false`). Smoke-level, not foundry signoff. |
+| `gds_stream_out` | `def_file: string`, `gds_file?: string`, `pdk?: "sky130A"`, `cwd?: string` | KLayout + Nangate45 LEFs | Nangate45 uses LEF abstracts. With `pdk: "sky130A"`, KLayout maps DEF layers and merges the PDK master GDS of each standard cell. Readback verifies the top and nonempty merged masters. |
+| `drc_klayout` | `gds_file: string`, `deck_file?: string`, `pdk?: "sky130A"`, `width_um?: number`, `space_um?: number`, `cwd?: string` | KLayout batch `-b -r` | Generated generic width/space smoke deck, or a PDK/custom `.drc` deck. Parses `.lyrdb` to per-rule counts. Every rule, including SKY130 `li.6`, contributes to the marker count. Require `success` and `clean` for the selected deck. |
 | `lvs_netgen` | `schematic_netlist: string`, `schematic_cell: string`, `layout_netlist: string`, `layout_cell: string`, `setup_file?: string`, `cwd?: string` | Netgen `-batch lvs -json` | SPICE-vs-SPICE comparison with net/device counts. Property errors count as mismatch. Does not do DRC. |
 | `extract_magic` | `source: string`, `output_spice?: string`, `cell?: string`, `tech_file?: string`, `cwd?: string` | Magic `ext2spice lvs` | Batch netlist extraction. Generic technology until a PDK tech file is provided. |
 | `gds_toolchain_info` | *none* | Probe | Returns container/host runtime and versions of KLayout, Magic, and Netgen. |
@@ -159,7 +177,7 @@ To force host binaries instead of container execution:
 export MCP_GDS_RUNTIME=host
 ```
 
-The repo `platforms/` directory is mounted read-only at `/opt/platforms` for LEF access. For Sky130 signoff, also set `MCP_GDS_PDK_ROOT` to a host volare cache (see [`eda-docker-images`](https://github.com/zesun33/eda-docker-images) PDK section).
+The repo `platforms/` directory is mounted read-only at `/opt/platforms` for LEF access. For Sky130 checks, also set `MCP_GDS_PDK_ROOT` to a host volare cache (see [`eda-docker-images`](https://github.com/zesun33/eda-docker-images) PDK section).
 
 
 ---

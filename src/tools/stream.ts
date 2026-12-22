@@ -9,11 +9,11 @@ export const NANGATE_MACRO_LEF = "/opt/platforms/nangate45/NangateOpenCellLibrar
 
 export const SKY130_TECH_LEF = "/pdk/sky130A/libs.ref/sky130_fd_sc_hd/techlef/sky130_fd_sc_hd__nom.tlef";
 export const SKY130_MACRO_LEF = "/pdk/sky130A/libs.ref/sky130_fd_sc_hd/lef/sky130_fd_sc_hd.lef";
+export const SKY130_GDS = "/pdk/sky130A/libs.ref/sky130_fd_sc_hd/gds/sky130_fd_sc_hd.gds";
 export const SKY130_MAP = "/pdk/sky130A/libs.tech/klayout/tech/sky130A.map";
 
 /**
- * Streams a DEF layout to GDSII via headless KLayout (abstract-level:
- * standard-cell footprints from LEF; full transistor GDS needs the PDK).
+ * Streams Nangate45 as LEF abstracts. SKY130 requires full standard-cell GDS.
  * Use for handoff previews and KLayout DRC input, not tapeout signoff.
  * Pass pdk "sky130A" (needs MCP_GDS_PDK_ROOT) to resolve Sky130 macros;
  * default Nangate45 LEFs cannot read foreign-technology DEFs.
@@ -46,11 +46,12 @@ export async function runStreamOut(
 
   const base = path.resolve(cwd || process.cwd());
   const out = outGds || defFile.replace(/\.def$/i, "") + ".gds";
+  if (await fs.lstat(path.resolve(base, out)).catch(() => null)) return fail(["Output already exists: " + out]);
   const scriptName = `.gds_stream_tmp_${Date.now()}.py`;
   const scriptPath = path.join(base, scriptName);
 
   try {
-    await fs.writeFile(scriptPath, streamOutScript(defFile, techLef, macroLef, out, pdk === "sky130A" ? SKY130_MAP : undefined), "utf-8");
+    await fs.writeFile(scriptPath, streamOutScript(defFile, techLef, macroLef, out, pdk ? SKY130_MAP : undefined, pdk ? SKY130_GDS : undefined), "utf-8");
     const res = await runner.execute("klayout", ["-b", "-z", "-r", scriptName], {
       cwd: base,
       timeoutMs: timeoutMs ?? 120000,
@@ -63,13 +64,17 @@ export async function runStreamOut(
     }
     const wrote = res.stdout.split("\n").some((l) => l.includes(`STREAM_WROTE:${out}`));
 
-    if (res.exitCode !== 0 || !wrote) {
+    const topCell = /^STREAM_TOP:(.+)$/m.exec(res.stdout)?.[1]?.trim();
+    const mergedCells = Number(/^STREAM_MERGED:(\d+)$/m.exec(res.stdout)?.[1] ?? 0);
+    const output = await fs.stat(path.resolve(base, out)).catch(() => null);
+    if (res.exitCode !== 0 || res.timedOut || !wrote || !output?.size || !topCell || !cellsWritten || (pdk && !mergedCells)) {
       const tail = `${res.stdout}\n${res.stderr}`.split("\n").map((l) => l.trim()).filter(Boolean).slice(-5);
       return { ...fail([`KLayout stream-out failed (exit ${res.exitCode}).`, ...tail]), ...(cellsWritten !== undefined ? { cellsWritten } : {}) };
     }
 
     return {
-      success: true, defFile, gdsFile: out,
+      success: true, defFile, gdsFile: out, topCell, mergedCells,
+      geometry: pdk ? "merged" : "abstract",
       ...(cellsWritten !== undefined ? { cellsWritten } : {}),
       warnings: [],
       errors: [],
